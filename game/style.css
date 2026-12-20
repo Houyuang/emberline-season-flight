@@ -1,0 +1,14 @@
+/* Emberline Season Flight — page shell. The game itself is one canvas. */
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; background: #10131f; }
+body {
+  display: grid; place-items: center; min-height: 100vh; padding: 18px;
+  font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif; color: #dfe6f2;
+}
+#stage { width: min(1280px, 100%); }
+#sky {
+  display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
+  border-radius: 14px; box-shadow: 0 24px 70px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.08);
+  background: #87a8c8; touch-action: none; cursor: crosshair;
+}
+#hint { text-align: center; font-size: 13px; letter-spacing: .04em; opacity: .72; margin: 10px 0 0; }
