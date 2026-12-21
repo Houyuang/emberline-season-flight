@@ -1,125 +1,181 @@
-// flight.js — the aeroplane as a small honest model: throttle feeds
-// thrust, bank makes the turn, pitch trades speed for height, fuel
-// burns with throttle squared, and arrivals are judged, not forgiven.
-// Damage is per part; a bent part changes how the plane behaves.
+// flight.js — the aircraft model. Arcade-honest: throttle buys speed,
+// bank makes the turn, pitch trades speed for height, and the ground
+// always collects its debt. No rendering in here; the model is testable
+// in plain Node.
 
-import { PARTS, clamp } from "./data.js";
-import { groundHeight } from "./world.js";
+import { groundHeight, stripAt, overWater, VALLEY } from "./terrain.js";
 
-export function newFlight(plane, upgrades) {
-  const has = (i) => upgrades.includes(i);
+export const LIMITS = {
+  stallSpeed: 24,       // m/s — below this the nose drops on its own
+  cruiseSpeed: 62,
+  maxSpeed: 96,
+  rotateSpeed: 31,
+};
+
+export function newPlane() {
+  const strip = VALLEY.startStrip;
   return {
-    x: 0, z: -260, y: 4, heading: 0, bank: 0, pitch: 0,
-    speed: 0, throttle: 0, vy: 0, airborne: false, landed: false, crashed: "",
-    fuel: 100 * plane.tank * (has(1) || has(2) ? 1.35 : 1),
-    fuelMax: 100 * plane.tank * (has(1) || has(2) ? 1.35 : 1),
-    parts: Object.fromEntries(PARTS.map((p) => [p, 100])),
-    crate: null, crates: 2, wind: 0, gust: 0, gLoad: 1, stall: false,
-    plane, upgrades: [...upgrades],
+    x: strip.x, y: groundHeight(strip.x, strip.z - 380) + 2.2, z: strip.z - 380,
+    heading: 0, pitch: 0, roll: 0,
+    speed: 0, throttle: 0, vertical: 0,
+    fuel: 100, hull: 100,
+    airborne: false, crashed: false, crashReason: "",
+    crate: null, crateDropped: false,
+    gLoad: 1, buffet: 0, wind: 0, gustPhase: 0, gustFreq: 0.55, dropRadius: 150,
   };
 }
 
-export const hullOf = (f) =>
-  PARTS.reduce((sum, p) => sum + f.parts[p], 0) / PARTS.length;
+// input: {throttleDelta, bank, pitch, drop} with bank/pitch in -1..1.
+// Returns a list of event strings the caller may announce.
+export function stepPlane(p, input, dt) {
+  const events = [];
+  if (p.crashed) return events;
+  dt = Math.min(dt, 0.05);
 
-function hurt(f, part, amount, scale) {
-  f.parts[part] = clamp(f.parts[part] - amount * scale, 0, 100);
-}
+  p.throttle = clamp(p.throttle + input.throttleDelta * dt * 0.55, 0, 1);
+  if (p.fuel <= 0) p.throttle = 0;
 
-// input: {throttle:-1..1, bank:-1..1, pitch:-1..1}; env: {wind, damageScale}
-export function stepFlight(f, input, dt, env) {
-  const p = f.plane;
-  const engineHealth = 0.45 + 0.55 * (f.parts.engine / 100);
-  const wingHealth = 0.7 + 0.3 * ((f.parts["left wing"] + f.parts["right wing"]) / 200);
+  // --- longitudinal: thrust, drag, gravity along the flight path
+  const thrust = p.throttle * 9.6;
+  // Holding S on the ground is the brake; in the air it only idles.
+  const braking = !p.airborne && input.throttleDelta < 0 && p.throttle <= 0.01;
+  const drag = 0.0022 * p.speed * p.speed + (p.airborne ? 0.4 : braking ? 5.2 : 1.6);
+  const gravityAlong = Math.sin(p.pitch) * 9.81;
+  p.speed = clamp(p.speed + (thrust - drag - gravityAlong) * dt, 0, LIMITS.maxSpeed + 14);
 
-  f.throttle = clamp(f.throttle + input.throttle * dt * 0.55, 0, 1);
-  if (f.fuel <= 0) f.throttle = Math.max(0, f.throttle - dt * 0.4);
-  // Full throttle empties a standard tank in ~2.5 min; a 0.7 cruise
-  // stretches past 4 min, so the lever stays a real decision.
-  f.fuel = Math.max(0, f.fuel - dt * (0.05 + 0.58 * f.throttle * f.throttle) / p.tank);
+  // --- attitude: authority grows with airspeed, so a slow plane feels
+  // heavy on the controls exactly when a pilot can least afford it.
+  const authority = clamp(p.speed / 46, 0.25, 1.25);
+  const targetRoll = input.bank * 1.05;
+  p.roll += (targetRoll - p.roll) * Math.min(1, dt * 3.4 * authority);
+  const stalled = p.airborne && p.speed < LIMITS.stallSpeed;
+  const targetPitch = stalled ? -0.34 : input.pitch * 0.42;
+  p.pitch += (targetPitch - p.pitch) * Math.min(1, dt * 2.6 * authority);
+  p.buffet = stalled ? Math.min(1, p.buffet + dt * 3) : Math.max(0, p.buffet - dt * 2);
+  if (stalled && !p.wasStalled) events.push("stall");
+  p.wasStalled = stalled;
 
-  const authority = clamp(f.speed / 26, 0, 1) * wingHealth;
-  const targetBank = input.bank * 0.85 * authority;
-  f.bank += (targetBank - f.bank) * Math.min(1, dt * 3.2);
-  f.pitch += (input.pitch * 0.42 * authority - f.pitch) * Math.min(1, dt * 2.6);
-
-  const thrust = f.throttle * 15.5 * p.speed * engineHealth;
-  const drag = 0.011 * f.speed * f.speed + Math.abs(f.bank) * 2.2;
-  const gravityTrade = -Math.sin(f.pitch) * 9.2;
-  f.speed = clamp(f.speed + (thrust - drag + gravityTrade) * dt, 0, 68 * p.speed);
-
-  const stallSpeed = (f.upgrades.includes(2) && p.id === "sparrow" ? 15 : 19);
-  f.stall = f.airborne && f.speed < stallSpeed;
-  if (f.stall) f.pitch -= dt * 0.7; // nose drops on its own
-
-  if (f.airborne) {
-    const turn = Math.tan(f.bank) * 9.81 / Math.max(14, f.speed);
-    f.heading += turn * dt;
-    f.gLoad = 1 / Math.max(0.45, Math.cos(f.bank));
-    if (f.gLoad > 2.1) hurt(f, "left wing", dt * 2.4, env.damageScale);
-    if (f.speed > 60 * p.speed) hurt(f, "propeller", dt * 1.6, env.damageScale);
-  }
-
-  f.gust = Math.sin(performance.now() / 1400 + f.z * 0.002) * env.wind * 0.45;
-  const drift = (env.wind + f.gust) * (f.airborne ? 1 : 0.15);
-  f.x += (Math.sin(f.heading) * f.speed + drift) * dt;
-  f.z += Math.cos(f.heading) * f.speed * dt;
-
-  const ground = groundHeight(f.x, f.z) + 3;
-  if (!f.airborne) {
-    f.y = ground;
-    f.vy = 0;
-    if (f.speed > 24 && f.pitch > 0.08) { f.airborne = true; f.vy = 2.2; }
+  // Coordinated turn: bank angle and speed set the turn rate.
+  if (p.airborne) {
+    const turnRate = (9.81 * Math.tan(clamp(p.roll, -1.1, 1.1))) / Math.max(p.speed, 18);
+    p.heading += turnRate * dt;
+    p.gLoad = 1 / Math.max(0.35, Math.cos(p.roll));
   } else {
-    const lift = clamp((f.speed - stallSpeed) / 16, -0.6, 1.25);
-    f.vy = Math.sin(f.pitch) * f.speed * 0.62 * p.climb * lift
-         + (lift > 0 ? 1.1 : -6.5 * (1 - lift));
-    f.y += f.vy * dt;
-    if (f.y <= ground) touchDown(f, ground, env);
+    p.heading += input.bank * dt * clamp(p.speed / 30, 0, 1) * 0.35;
+    p.gLoad = 1;
   }
 
-  if (f.crate && !f.crate.done) {
-    const c = f.crate;
-    c.vy = Math.max(c.vy - dt * 7, -6.5); // parachute terminal sink
-    c.x += (c.vx + drift * 0.7) * dt;
-    c.z += c.vz * dt;
-    c.y += c.vy * dt;
-    if (c.y <= groundHeight(c.x, c.z) + 1) { c.done = true; c.y = groundHeight(c.x, c.z) + 1; }
+  // --- move
+  const climb = p.airborne ? Math.sin(p.pitch) * p.speed : 0;
+  p.vertical += (climb - p.vertical) * Math.min(1, dt * 2.2);
+  const flat = Math.cos(p.pitch) * p.speed;
+  // v2: valley gusts — sawtooth crosswind, telegraphed by buffet rise.
+  p.gustPhase += dt;
+  const gust = p.airborne ? Math.sin(p.gustPhase * (p.gustFreq || 0.55)) * (p.wind || 0) : 0;
+  p.x += Math.sin(p.heading) * flat * dt + gust * dt;
+  p.z += Math.cos(p.heading) * flat * dt;
+  p.y += p.vertical * dt;
+
+  // --- fuel and strain
+  p.fuel = Math.max(0, p.fuel - dt * (0.1 + p.throttle * p.throttle * 0.95));
+  if (p.speed > LIMITS.maxSpeed) {
+    p.hull = Math.max(0, p.hull - dt * 2.2);
+    if (!p.wasOverspeed) events.push("overspeed");
+    p.wasOverspeed = true;
+  } else p.wasOverspeed = false;
+  if (p.gLoad > 2.6) p.hull = Math.max(0, p.hull - dt * 1.4);
+
+  // --- ground contact
+  const ground = groundHeight(p.x, p.z);
+  const gearY = ground + 2.2;
+  if (!p.airborne) {
+    p.y = gearY;
+    if (p.speed > LIMITS.rotateSpeed && p.pitch > 0.07) {
+      p.airborne = true;
+      p.vertical = 3.2;
+      events.push("takeoff");
+    }
+  } else if (p.y <= gearY) {
+    const verdict = judgeTouchdown(p);
+    if (verdict.crash) {
+      p.crashed = true;
+      p.crashReason = verdict.reason;
+      p.y = gearY;
+      events.push("crash");
+    } else {
+      p.airborne = false;
+      p.y = gearY;
+      p.pitch = Math.min(p.pitch, 0.02);
+      p.roll *= 0.3;
+      p.hull = Math.max(0, p.hull - verdict.damage);
+      events.push(verdict.damage > 6 ? "firm-landing" : "landing");
+      if (p.hull <= 0) {
+        p.crashed = true;
+        p.crashReason = "The airframe gave up on that arrival.";
+        events.push("crash");
+      }
+    }
   }
-  return f;
-}
 
-function touchDown(f, ground, env) {
-  const sink = -f.vy;
-  const sideways = Math.abs(Math.sin(f.heading));
-  const onStrip = Math.abs(f.x) < 46 && (Math.abs(f.z) < 460 || Math.abs(f.z - 5800) < 460);
-  f.y = ground;
-  if (sink > 7.5 || (sideways > 0.55 && f.speed > 26)) {
-    f.crashed = sink > 7.5 ? "Arrived like a dropped piano — sink rate too high."
-                           : "Ground-looped: touched down sideways at speed.";
-    hurt(f, "gear", 70, env.damageScale); hurt(f, "propeller", 55, env.damageScale);
-    hurt(f, "engine", 40, env.damageScale);
-  } else {
-    if (sink > 3.2) { hurt(f, "gear", (sink - 3.2) * 9, env.damageScale); }
-    if (!onStrip) { hurt(f, "gear", 14, env.damageScale); hurt(f, "tail", 6, env.damageScale); }
-    if (Math.abs(f.bank) > 0.35) hurt(f, f.bank > 0 ? "right wing" : "left wing", 16, env.damageScale);
-    f.landed = true;
-    f.touchQuality = sink < 1.4 && onStrip ? "greased" : sink < 3.2 ? "firm" : "heavy";
-    f.onStrip = onStrip;
+  // --- the supply crate, once away, flies its own small story
+  if (input.drop && !p.crateDropped && p.airborne) {
+    p.crateDropped = true;
+    p.crate = {
+      x: p.x, y: p.y - 3, z: p.z,
+      vx: Math.sin(p.heading) * p.speed * 0.92,
+      vz: Math.cos(p.heading) * p.speed * 0.92,
+      vy: p.vertical - 2, landed: false, miss: null,
+    };
+    events.push("crate-away");
   }
-  f.airborne = false;
-  f.vy = 0;
+  if (p.crate && !p.crate.landed) {
+    const c = p.crate;
+    c.vy = Math.max(c.vy - 9.81 * dt, -11); // parachute terminal sink
+    const dragK = Math.exp(-dt * 0.38);
+    c.vx *= dragK; c.vz *= dragK;
+    c.x += c.vx * dt; c.z += c.vz * dt; c.y += c.vy * dt;
+    const cg = groundHeight(c.x, c.z);
+    if (c.y <= cg + 1) {
+      c.y = cg + 1;
+      c.landed = true;
+      c.miss = Math.hypot(c.x - VALLEY.camp.x, c.z - VALLEY.camp.z);
+      events.push(c.miss <= (p.dropRadius || 150) ? "crate-hit" : "crate-miss");
+    }
+  }
+  return events;
 }
 
-export function dropCrate(f) {
-  if (!f.airborne || f.crates <= 0 || (f.crate && !f.crate.done)) return false;
-  f.crates--;
-  f.crate = { x: f.x, z: f.z, y: f.y - 2, vx: Math.sin(f.heading) * f.speed * 0.55,
-              vz: Math.cos(f.heading) * f.speed * 0.55, vy: -1, done: false };
-  return true;
+export function judgeTouchdown(p) {
+  const strip = stripAt(p.x, p.z);
+  const sink = -p.vertical;
+  if (overWater(p.x, p.z)) {
+    return { crash: true, reason: "Ditched in the lake — the rescue plane needed rescuing.", damage: 100 };
+  }
+  if (Math.abs(p.roll) > 0.55) {
+    return { crash: true, reason: "A wingtip caught first and slewed the plane around.", damage: 100 };
+  }
+  if (sink > 7.5) {
+    return { crash: true, reason: "Arrived like a dropped toolbox — sink rate far too high.", damage: 100 };
+  }
+  if (!strip && p.speed > 44) {
+    return { crash: true, reason: "Too fast for rough ground; the gear folded.", damage: 100 };
+  }
+  let damage = 0;
+  if (sink > 3.2) damage += (sink - 3.2) * 7;
+  if (!strip) damage += 9;
+  if (Math.abs(p.roll) > 0.28) damage += 6;
+  return { crash: false, reason: "", damage: Math.round(damage) };
 }
 
-export function repairCost(f) {
-  return Math.round(PARTS.reduce((s, p) => s + (100 - f.parts[p]), 0) * 2.4);
+export function headingDeg(p) {
+  const deg = (p.heading * 180) / Math.PI;
+  return ((deg % 360) + 360) % 360;
 }
-export function repairAll(f) { for (const p of PARTS) f.parts[p] = 100; }
+
+export function knots(p) {
+  return p.speed * 1.94384;
+}
+
+export function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
