@@ -1,75 +1,21 @@
-// controls.js — keyboard and mouse, folded into one small input state
-// the flight model can read without knowing where a command came from.
-
+// Keyboard state with edge-triggered presses for panel keys.
 export class Controls {
-  constructor(canvas) {
-    this.keys = new Set();
-    this.mouseBank = 0;
-    this.mousePitch = 0;
-    this.dragging = false;
-    this.pressed = new Set(); // edge-triggered, cleared each frame
-
-    window.addEventListener("keydown", (e) => {
-      const k = e.key.toLowerCase();
-      if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) e.preventDefault();
-      if (!this.keys.has(k)) this.pressed.add(k);
-      this.keys.add(k);
+  constructor() {
+    this.down = new Set(); this.pressed = new Set();
+    addEventListener("keydown", e => {
+      if (!this.down.has(e.code)) this.pressed.add(e.code);
+      this.down.add(e.code);
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
     });
-    window.addEventListener("keyup", (e) => this.keys.delete(e.key.toLowerCase()));
-    window.addEventListener("blur", () => this.keys.clear());
-
-    canvas.addEventListener("pointerdown", (e) => {
-      this.dragging = true;
-      this.dragX = e.clientX;
-      this.dragY = e.clientY;
-      canvas.setPointerCapture(e.pointerId);
-    });
-    canvas.addEventListener("pointermove", (e) => {
-      if (!this.dragging) return;
-      this.mouseBank = clampNum((e.clientX - this.dragX) / 190, -1, 1);
-      this.mousePitch = clampNum((this.dragY - e.clientY) / 170, -1, 1);
-    });
-    const release = () => {
-      this.dragging = false;
-      this.mouseBank = 0;
-      this.mousePitch = 0;
+    addEventListener("keyup", e => this.down.delete(e.code));
+  }
+  axis() {
+    return {
+      roll: (this.down.has("ArrowRight") ? 1 : 0) - (this.down.has("ArrowLeft") ? 1 : 0),
+      pitch: (this.down.has("ArrowUp") ? 1 : 0) - (this.down.has("ArrowDown") ? 1 : 0),
+      throttle: (this.down.has("KeyW") ? 1 : 0) - (this.down.has("KeyS") ? 1 : 0),
     };
-    canvas.addEventListener("pointerup", release);
-    canvas.addEventListener("pointercancel", release);
   }
-
-  get throttleDelta() {
-    let d = 0;
-    if (this.keys.has("w") || this.keys.has("shift")) d += 1;
-    if (this.keys.has("s") || this.keys.has("control")) d -= 1;
-    return d;
-  }
-
-  get bank() {
-    let b = this.mouseBank;
-    if (this.keys.has("a") || this.keys.has("arrowleft")) b -= 1;
-    if (this.keys.has("d") || this.keys.has("arrowright")) b += 1;
-    return clampNum(b, -1, 1);
-  }
-
-  get pitch() {
-    let p = this.mousePitch;
-    if (this.keys.has("arrowup")) p += 1;
-    if (this.keys.has("arrowdown")) p -= 1;
-    return clampNum(p, -1, 1);
-  }
-
-  take(key) {
-    const hit = this.pressed.has(key);
-    this.pressed.delete(key);
-    return hit;
-  }
-
-  endFrame() {
-    this.pressed.clear();
-  }
-}
-
-function clampNum(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, v));
+  hit(code) { return this.pressed.has(code); }
+  endFrame() { this.pressed.clear(); }
 }

@@ -1,181 +1,56 @@
-// flight.js — the aircraft model. Arcade-honest: throttle buys speed,
-// bank makes the turn, pitch trades speed for height, and the ground
-// always collects its debt. No rendering in here; the model is testable
-// in plain Node.
+// Flight model: arcade energy, crosswind gusts, thermal lift, rival pace.
+import { THERMALS, RIVAL } from "./missions.js";
+import { groundHeight } from "./terrain.js";
 
-import { groundHeight, stripAt, overWater, VALLEY } from "./terrain.js";
-
-export const LIMITS = {
-  stallSpeed: 24,       // m/s — below this the nose drops on its own
-  cruiseSpeed: 62,
-  maxSpeed: 96,
-  rotateSpeed: 31,
-};
-
-export function newPlane() {
-  const strip = VALLEY.startStrip;
+export function newFlight(aircraft, difficulty) {
   return {
-    x: strip.x, y: groundHeight(strip.x, strip.z - 380) + 2.2, z: strip.z - 380,
-    heading: 0, pitch: 0, roll: 0,
-    speed: 0, throttle: 0, vertical: 0,
-    fuel: 100, hull: 100,
-    airborne: false, crashed: false, crashReason: "",
-    crate: null, crateDropped: false,
-    gLoad: 1, buffet: 0, wind: 0, gustPhase: 0, gustFreq: 0.55, dropRadius: 150,
+    x: 0, y: 320, z: 0, vx: 0, vy: 0, speed: 68 * aircraft.speed,
+    throttle: 0.62, bank: 0, pitch: 0, fuel: 100 * aircraft.fuel,
+    t: 0, rivalZ: -60, split: 0, thermal: null, gustPhase: Math.random() * 9,
+    diff: difficulty, // {wind, pay, damage, name}
   };
 }
 
-// input: {throttleDelta, bank, pitch, drop} with bank/pitch in -1..1.
-// Returns a list of event strings the caller may announce.
-export function stepPlane(p, input, dt) {
-  const events = [];
-  if (p.crashed) return events;
-  dt = Math.min(dt, 0.05);
-
-  p.throttle = clamp(p.throttle + input.throttleDelta * dt * 0.55, 0, 1);
-  if (p.fuel <= 0) p.throttle = 0;
-
-  // --- longitudinal: thrust, drag, gravity along the flight path
-  const thrust = p.throttle * 9.6;
-  // Holding S on the ground is the brake; in the air it only idles.
-  const braking = !p.airborne && input.throttleDelta < 0 && p.throttle <= 0.01;
-  const drag = 0.0022 * p.speed * p.speed + (p.airborne ? 0.4 : braking ? 5.2 : 1.6);
-  const gravityAlong = Math.sin(p.pitch) * 9.81;
-  p.speed = clamp(p.speed + (thrust - drag - gravityAlong) * dt, 0, LIMITS.maxSpeed + 14);
-
-  // --- attitude: authority grows with airspeed, so a slow plane feels
-  // heavy on the controls exactly when a pilot can least afford it.
-  const authority = clamp(p.speed / 46, 0.25, 1.25);
-  const targetRoll = input.bank * 1.05;
-  p.roll += (targetRoll - p.roll) * Math.min(1, dt * 3.4 * authority);
-  const stalled = p.airborne && p.speed < LIMITS.stallSpeed;
-  const targetPitch = stalled ? -0.34 : input.pitch * 0.42;
-  p.pitch += (targetPitch - p.pitch) * Math.min(1, dt * 2.6 * authority);
-  p.buffet = stalled ? Math.min(1, p.buffet + dt * 3) : Math.max(0, p.buffet - dt * 2);
-  if (stalled && !p.wasStalled) events.push("stall");
-  p.wasStalled = stalled;
-
-  // Coordinated turn: bank angle and speed set the turn rate.
-  if (p.airborne) {
-    const turnRate = (9.81 * Math.tan(clamp(p.roll, -1.1, 1.1))) / Math.max(p.speed, 18);
-    p.heading += turnRate * dt;
-    p.gLoad = 1 / Math.max(0.35, Math.cos(p.roll));
-  } else {
-    p.heading += input.bank * dt * clamp(p.speed / 30, 0, 1) * 0.35;
-    p.gLoad = 1;
-  }
-
-  // --- move
-  const climb = p.airborne ? Math.sin(p.pitch) * p.speed : 0;
-  p.vertical += (climb - p.vertical) * Math.min(1, dt * 2.2);
-  const flat = Math.cos(p.pitch) * p.speed;
-  // v2: valley gusts — sawtooth crosswind, telegraphed by buffet rise.
-  p.gustPhase += dt;
-  const gust = p.airborne ? Math.sin(p.gustPhase * (p.gustFreq || 0.55)) * (p.wind || 0) : 0;
-  p.x += Math.sin(p.heading) * flat * dt + gust * dt;
-  p.z += Math.cos(p.heading) * flat * dt;
-  p.y += p.vertical * dt;
-
-  // --- fuel and strain
-  p.fuel = Math.max(0, p.fuel - dt * (0.1 + p.throttle * p.throttle * 0.95));
-  if (p.speed > LIMITS.maxSpeed) {
-    p.hull = Math.max(0, p.hull - dt * 2.2);
-    if (!p.wasOverspeed) events.push("overspeed");
-    p.wasOverspeed = true;
-  } else p.wasOverspeed = false;
-  if (p.gLoad > 2.6) p.hull = Math.max(0, p.hull - dt * 1.4);
-
-  // --- ground contact
-  const ground = groundHeight(p.x, p.z);
-  const gearY = ground + 2.2;
-  if (!p.airborne) {
-    p.y = gearY;
-    if (p.speed > LIMITS.rotateSpeed && p.pitch > 0.07) {
-      p.airborne = true;
-      p.vertical = 3.2;
-      events.push("takeoff");
-    }
-  } else if (p.y <= gearY) {
-    const verdict = judgeTouchdown(p);
-    if (verdict.crash) {
-      p.crashed = true;
-      p.crashReason = verdict.reason;
-      p.y = gearY;
-      events.push("crash");
-    } else {
-      p.airborne = false;
-      p.y = gearY;
-      p.pitch = Math.min(p.pitch, 0.02);
-      p.roll *= 0.3;
-      p.hull = Math.max(0, p.hull - verdict.damage);
-      events.push(verdict.damage > 6 ? "firm-landing" : "landing");
-      if (p.hull <= 0) {
-        p.crashed = true;
-        p.crashReason = "The airframe gave up on that arrival.";
-        events.push("crash");
-      }
+export function thermalLift(f) {
+  for (const th of THERMALS) {
+    const dx = f.x - th.x, dz = (f.z % 8600) - th.z;
+    const d2 = dx * dx + dz * dz;
+    if (d2 < 260 * 260) {
+      const core = 1 - Math.sqrt(d2) / 260;
+      return { name: th.name, lift: 8 * core * core + 1.5 * core };
     }
   }
-
-  // --- the supply crate, once away, flies its own small story
-  if (input.drop && !p.crateDropped && p.airborne) {
-    p.crateDropped = true;
-    p.crate = {
-      x: p.x, y: p.y - 3, z: p.z,
-      vx: Math.sin(p.heading) * p.speed * 0.92,
-      vz: Math.cos(p.heading) * p.speed * 0.92,
-      vy: p.vertical - 2, landed: false, miss: null,
-    };
-    events.push("crate-away");
-  }
-  if (p.crate && !p.crate.landed) {
-    const c = p.crate;
-    c.vy = Math.max(c.vy - 9.81 * dt, -11); // parachute terminal sink
-    const dragK = Math.exp(-dt * 0.38);
-    c.vx *= dragK; c.vz *= dragK;
-    c.x += c.vx * dt; c.z += c.vz * dt; c.y += c.vy * dt;
-    const cg = groundHeight(c.x, c.z);
-    if (c.y <= cg + 1) {
-      c.y = cg + 1;
-      c.landed = true;
-      c.miss = Math.hypot(c.x - VALLEY.camp.x, c.z - VALLEY.camp.z);
-      events.push(c.miss <= (p.dropRadius || 150) ? "crate-hit" : "crate-miss");
-    }
-  }
-  return events;
+  return null;
 }
 
-export function judgeTouchdown(p) {
-  const strip = stripAt(p.x, p.z);
-  const sink = -p.vertical;
-  if (overWater(p.x, p.z)) {
-    return { crash: true, reason: "Ditched in the lake — the rescue plane needed rescuing.", damage: 100 };
-  }
-  if (Math.abs(p.roll) > 0.55) {
-    return { crash: true, reason: "A wingtip caught first and slewed the plane around.", damage: 100 };
-  }
-  if (sink > 7.5) {
-    return { crash: true, reason: "Arrived like a dropped toolbox — sink rate far too high.", damage: 100 };
-  }
-  if (!strip && p.speed > 44) {
-    return { crash: true, reason: "Too fast for rough ground; the gear folded.", damage: 100 };
-  }
-  let damage = 0;
-  if (sink > 3.2) damage += (sink - 3.2) * 7;
-  if (!strip) damage += 9;
-  if (Math.abs(p.roll) > 0.28) damage += 6;
-  return { crash: false, reason: "", damage: Math.round(damage) };
+export function stepFlight(f, input, sortie, aircraft, dt) {
+  f.t += dt;
+  f.throttle = clamp(f.throttle + input.throttle * dt * 0.55, 0.15, 1);
+  const targetSpeed = (38 + f.throttle * 78) * aircraft.speed;
+  f.speed += (targetSpeed - f.speed) * Math.min(1, dt * 0.8);
+  f.bank += ((input.roll * 0.85) - f.bank) * Math.min(1, dt * 5);
+  f.pitch += ((input.pitch * 0.6) - f.pitch) * Math.min(1, dt * 4);
+
+  const gust = Math.sin(f.t * 0.9 + f.gustPhase) * sortie.gust * f.diff.wind
+    + Math.sin(f.t * 2.7) * sortie.gust * 0.35 * f.diff.wind;
+  const windPush = (sortie.wind * 1.6 + gust * 3.2) * f.diff.wind;
+
+  f.vx = f.bank * f.speed * 0.55 + windPush;
+  const lift = thermalLift(f);
+  f.thermal = lift;
+  f.vy = f.pitch * f.speed * 0.42 + (lift ? lift.lift : 0) - (f.speed < 46 ? 9 : 1.2);
+
+  f.x = clamp(f.x + f.vx * dt, -1150, 1150);
+  f.y = clamp(f.y + f.vy * dt, 24, 980);
+  f.z += f.speed * dt;
+  f.fuel = Math.max(0, f.fuel - dt * (0.55 + f.throttle * 0.9) / aircraft.fuel);
+
+  // Live rival flies the same route at her own pace; split is seconds.
+  f.rivalZ += f.speed * RIVAL.pace * (1 + Math.sin(f.t * 0.23) * 0.05) * dt;
+  f.split = (f.z - f.rivalZ) / Math.max(30, f.speed);
+
+  const ground = groundHeight(f.x, f.z % 8600) + 26;
+  return { ground, crashed: f.y <= ground && f.vy < -14, landed: f.y <= ground + 4 };
 }
 
-export function headingDeg(p) {
-  const deg = (p.heading * 180) / Math.PI;
-  return ((deg % 360) + 360) % 360;
-}
-
-export function knots(p) {
-  return p.speed * 1.94384;
-}
-
-export function clamp(v, lo, hi) {
-  return Math.min(hi, Math.max(lo, v));
-}
+export function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
